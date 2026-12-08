@@ -1,0 +1,114 @@
+================================================================================
+Calibration-audit API demo — IPW CTR calibration with late labels
+base_url = http://127.0.0.1:8000
+beats    = [1] interval boundaries  [2] late labels flip verdict  [3] re-check after reset
+================================================================================
+
+[0] GET /health -> 200 {'status': 'ok', 'step': 0, 'dtype': 'float64', 'device': 'cpu'}
+  [PASS] health ok
+  [PASS] calibration ledger reset for a re-runnable demo — model_step=0
+  [PASS] model reset to documented preset
+
+[1] POST /calibration/records — 9 exposures, server freezes step & p
+  [PASS] record CAL-EARLY-A frozen at step 0 / p~0.80 — p=0.800000000000 (|Δ|=0.00e+00), w=1.000
+  [PASS] record CAL-EARLY-B frozen at step 0 / p~0.70 — p=0.700000000000 (|Δ|=0.00e+00), w=1.000
+  [PASS] record CAL-LATE-1 frozen at step 0 / p~0.90 — p=0.900000000000 (|Δ|=1.11e-16), w=10.000
+  [PASS] record CAL-LATE-2 frozen at step 0 / p~0.80 — p=0.800000000000 (|Δ|=0.00e+00), w=4.000
+  [PASS] record CAL-LATE-3 frozen at step 0 / p~0.65 — p=0.650000000000 (|Δ|=0.00e+00), w=5.000
+  [PASS] record CAL-LATE-4 frozen at step 0 / p~0.95 — p=0.950000000000 (|Δ|=1.11e-16), w=2.000
+  [PASS] record CAL-EDGE-ONE frozen at step 0 / p~1.00 — p=1.000000000000 (|Δ|=0.00e+00), w=1.000
+  [PASS] record CAL-EDGE-LOW frozen at step 0 / p~0.20 — p=0.200000000000 (|Δ|=2.78e-17), w=1.000
+  [PASS] record CAL-EDGE-HIGH frozen at step 0 / p~0.40 — p=0.400000000000 (|Δ|=0.00e+00), w=1.000
+  [PASS] duplicate exposure record -> 409 duplicate_exposure — HTTP 409
+
+[2] Interval boundaries — [low, high) left-closed/right-open, high=1 closes top
+    frozen edge probabilities: EDGE-LOW=0.20000000000000004  EDGE-HIGH=0.4  EDGE-ONE=1.0
+  [PASS] engine can produce a frozen prediction exactly 1.0 — p(EDGE-ONE)=1.0
+    query [0.20000000000000004, 0.4) -> ['CAL-EDGE-LOW']
+  [PASS] half-open interval selects exactly the lower-edge specimen — got ['CAL-EDGE-LOW']
+  [PASS] lower edge p==low is included
+  [PASS] upper edge p==high is excluded (half-open)
+  [PASS] selector echoes half-open notation
+    query [0.20000000000000004, 1] -> ['CAL-EARLY-A', 'CAL-EARLY-B', 'CAL-EDGE-HIGH', 'CAL-EDGE-LOW', 'CAL-EDGE-ONE', 'CAL-LATE-1', 'CAL-LATE-2', 'CAL-LATE-3', 'CAL-LATE-4']
+  [PASS] high == 1 closes the top: EDGE-HIGH included
+  [PASS] high == 1 closes the top: EDGE-ONE (p==1) included
+  [PASS] interval flags report upper_inclusive=true
+    query [1, 1] -> ['CAL-EDGE-ONE']  selector=[1, 1]
+  [PASS] [1, 1] selects exactly the p==1 record via the endpoint-1 rule
+    literal [0.4, 0.8) -> n=3, ids=['CAL-EARLY-B', 'CAL-EDGE-HIGH', 'CAL-LATE-3'] (edge floats use the exact stored doubles above)
+  [PASS] literal interval uses the documented selector
+
+[3] Headline interval [0.6, 1.0] — labels not yet reported
+    n=7 labeled=0 pending=7
+    weighted avg prediction = 0.827083333333 (target 0.827083333333)
+    reachable CTR bounds    = [0.000000, 1.000000]  (pending -> 0 / 1)
+    verdict                = not_confirmed | 加权平均预测 0.827083 未高于可达上界 1.000000；仍有待回报标签（取 0/1 皆有可能），尚不能确认高估。
+  [PASS] headline cohort has 7 exposures
+  [PASS] all 7 pending initially
+  [PASS] pending-only bounds are [0, 1]
+  [PASS] IPW avg matches hand-computed 19.85/24 — avg=0.8270833333
+  [PASS] no confirmation while upper bound is 1
+
+[4] Batch validation — unknown exposure / in-batch duplicate reject ALL
+    duplicate batch -> HTTP 400 reason=label_batch_rejected dups=['CAL-LATE-1']
+  [PASS] in-batch duplicate -> HTTP 400 whole-batch rejection
+    unknown batch  -> HTTP 400 unknown=['CAL-GHOST-999']
+  [PASS] unknown exposure -> HTTP 400 whole-batch rejection
+  [PASS] rejected batches changed nothing (still 7 pending)
+
+[5] Early batch EVAL-EARLY-01 — the two small-weight labels arrive
+    -> HTTP 200 reported=['CAL-EARLY-A', 'CAL-EARLY-B'] corrected=[]
+  [PASS] early batch accepted
+    bounds = [0.000000, 0.916667] (upper target 0.916667)
+    avg prediction = 0.827083  confirmed=False
+  [PASS] early labels tighten upper to 22/24
+  [PASS] still not confirmed: avg 0.827 < upper 0.917
+
+[6] Late batch EVAL-LATE-02 — the missing click reports arrive
+    -> HTTP 200 reported=['CAL-EDGE-ONE', 'CAL-LATE-1', 'CAL-LATE-2', 'CAL-LATE-3', 'CAL-LATE-4']
+  [PASS] late batch accepted for all five exposures
+    bounds = [0.083333, 0.083333] (collapsed; target 0.083333)
+    avg prediction = 0.827083
+    verdict        = confirmed_overestimation
+    加权平均预测 0.827083 严格高于实际点击率可达上界 0.083333（余量 +0.743750）（标签已到齐，上下限重合为实际加权点击率），确认模型高估点击率。
+  [PASS] labels complete -> bounds collapse to weighted CTR 2/24
+  [PASS] LATE LABELS FLIP THE CONCLUSION -> confirmed overestimation
+
+[7] Correction batch EVAL-CORRECT-03 — CAL-LATE-3: 0 -> 1
+    -> HTTP 200 reported=[] corrected=['CAL-LATE-3']
+  [PASS] correction accepted and classified
+    weighted CTR after correction = 0.291667 (target 0.291667)
+    avg prediction = 0.827083, margin = 0.535417, confirmed=True
+  [PASS] correction moves weighted CTR to 7/24
+  [PASS] overestimation remains confirmed after correction
+  [PASS] correction audit trail keeps report + correction events — events=[('report', 'EVAL-LATE-02'), ('correction', 'EVAL-CORRECT-03')]
+
+[8] Train one step -> live predictions move, calibration summary does not
+  [PASS] training step commits (step 0 -> 1) — step=1
+    CAL-EARLY-A frozen p = 0.800000000000; current /predict at step 1 = 0.000488395505
+  [PASS] live model probability moved after training
+  [PASS] calibration headline summary unchanged by training — avg 0.827083333333 vs 0.827083333333
+  [PASS] boundary membership unchanged by training
+
+[9] POST /state/reset -> re-run the same calibration queries
+  [PASS] model reset again to step 0
+  [PASS] headline summary identical after model reset
+  [PASS] boundary membership identical after model reset
+  [PASS] all 9 calibration records survive model reset
+  [PASS] corrected label survives model reset
+  [PASS] recorded step numbers remain historical (all 0)
+    after reset, current /predict for CAL-EARLY-A = 0.800000000000 (frozen 0.800000000000)
+  [PASS] reset restores the record-time preset prediction
+    calibration ledger: 9 exposures, 7 labeled, 2 pending, 3 accepted label batches
+
+================================================================================
+Calibration demo checks: 52/52 passed
+CALIBRATION DEMO RESULT: ALL CHECKS PASSED
+Key evidence:
+  * [low, high) keeps the lower edge and drops the upper edge; high=1 closes top;
+  * bad label batches (duplicate / unknown) are rejected with zero mutation;
+  * before late labels: upper bound 1 -> not confirmed; after EVAL-LATE-02: weighted CTR 0.0833 vs avg prediction 0.8271 -> confirmed overestimation;
+  * correction moves CTR to 0.2917; verdict holds;
+  * training changes live /predict but not calibration bins; /state/reset leaves
+    the ledger, frozen probabilities, labels and summary identical.
+================================================================================

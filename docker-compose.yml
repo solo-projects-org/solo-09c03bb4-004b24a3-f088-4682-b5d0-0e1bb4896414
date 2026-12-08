@@ -40,3 +40,23 @@ services:
       api:
         condition: service_healthy
     restart: "no"
+
+  # Calibration-audit end-to-end demonstration (interval boundaries, late labels
+  # flipping the overestimation verdict, re-check after model reset). Run with:
+  #   docker compose --profile calibration-demo run --rm calibration-demo
+  # or on the host against a running API:
+  #   python3 demo/demo_calibration.py --base-url http://127.0.0.1:8000
+  calibration-demo:
+    profiles: ["calibration-demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ctr-sharded-training:1.0.0
+    container_name: ctr-sharded-calibration-demo
+    command: ["python", "demo/demo_calibration.py"]
+    environment:
+      BASE_URL: "http://api:8000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: "no"

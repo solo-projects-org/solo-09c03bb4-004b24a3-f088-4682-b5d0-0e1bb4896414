@@ -1,0 +1,231 @@
+== health ==
+{"status":"ok","service":"ctr-sharded-training","version":"1.0.0","dtype":"float64","device":"cpu","step":0}
+
+== clear calibration ledger (demo hygiene) + reset model to seed 20261208 ==
+{
+    "ok": true,
+    "reset": "calibration_ledger",
+    "cleared_records": true,
+    "model_state_untouched": true,
+    "model_step": 0
+}
+model reset: step = 0 products = 6
+
+== record CURL-E1: pid0, target p=0.50 (z=0), pi=0.5 -> weight 2 ==
+{
+    "ok": true,
+    "recorded": true,
+    "record": {
+        "exposure_id": "CURL-E1",
+        "product_id": 0,
+        "sampling_probability": 0.5,
+        "weight": 2.0,
+        "step_recorded": 0,
+        "logit_recorded": 0.0,
+        "predicted_probability": 0.5,
+        "label": null,
+        "label_status": "pending",
+        "label_evaluation_id": null,
+        "label_events": [],
+        "query": [
+            0.0,
+            0.0,
+            0.0,
+            -0.0
+        ]
+    }
+}
+
+== record CURL-E2: pid1, target p=0.80 (z=logit(0.8)), pi=0.25 -> weight 4 ==
+{
+    "ok": true,
+    "recorded": true,
+    "record": {
+        "exposure_id": "CURL-E2",
+        "product_id": 1,
+        "sampling_probability": 0.25,
+        "weight": 4.0,
+        "step_recorded": 0,
+        "logit_recorded": 1.3862943611198904,
+        "predicted_probability": 0.8,
+        "label": null,
+        "label_status": "pending",
+        "label_evaluation_id": null,
+        "label_events": [],
+        "query": [
+            0.688512753366908,
+            0.7593509257506491,
+            -1.124280668939265,
+            -0.2889700961873155
+        ]
+    }
+}
+
+== record CURL-E3: pid0, z=100 -> sigmoid rounds to p=1.0, pi=1 -> weight 1 ==
+{
+    "ok": true,
+    "recorded": true,
+    "record": {
+        "exposure_id": "CURL-E3",
+        "product_id": 0,
+        "sampling_probability": 1.0,
+        "weight": 1.0,
+        "step_recorded": 0,
+        "logit_recorded": 100.0,
+        "predicted_probability": 1.0,
+        "label": null,
+        "label_status": "pending",
+        "label_evaluation_id": null,
+        "label_events": [],
+        "query": [
+            94.21107256415311,
+            44.05402410759196,
+            70.52840418442074,
+            -33.33853265502636
+        ]
+    }
+}
+
+== boundary query [0.5, 0.8): lower edge included, upper edge excluded ==
+selector: [0.5, 0.8)
+members: ['CURL-E1']
+
+== endpoint-1 rule: [1, 1] includes the p == 1 record CURL-E3 ==
+selector: [1, 1] upper_inclusive: True
+members: ['CURL-E3']
+
+== full range BEFORE labels: all pending -> CTR bounds [0, 1], not confirmed ==
+n: 3 pending: 3
+avg_prediction: 0.7428571428571429
+ctr bounds: 0.0 1.0
+confirmed: False not_confirmed
+
+== rejected batch #1: in-batch duplicate CURL-E1 -> HTTP 400, whole batch back ==
+HTTP_STATUS=400
+{
+    "ok": false,
+    "accepted": false,
+    "error": {
+        "type": "LabelBatchRejected",
+        "reason": "label_batch_rejected",
+        "message": "label batch rejected as a whole \u2014 duplicate exposure id(s) within batch: ['CURL-E1']; no label was changed",
+        "unknown_exposure_ids": [],
+        "duplicate_exposure_ids": [
+            "CURL-E1"
+        ],
+        "evaluation_id": "CURL-EVAL-BAD-DUP"
+    }
+}
+
+== rejected batch #2: unknown exposure -> HTTP 400, the valid sibling is not applied ==
+HTTP_STATUS=400
+{
+    "ok": false,
+    "accepted": false,
+    "error": {
+        "type": "LabelBatchRejected",
+        "reason": "label_batch_rejected",
+        "message": "label batch rejected as a whole \u2014 unknown exposure id(s): ['CURL-GHOST']; no label was changed",
+        "unknown_exposure_ids": [
+            "CURL-GHOST"
+        ],
+        "duplicate_exposure_ids": [],
+        "evaluation_id": "CURL-EVAL-BAD-UNKNOWN"
+    }
+}
+
+== late label batch by evaluation number CURL-EVAL-001: all three clicks = 0 ==
+{
+    "ok": true,
+    "accepted": true,
+    "evaluation_id": "CURL-EVAL-001",
+    "batch_size": 3,
+    "reported": [
+        "CURL-E1",
+        "CURL-E2",
+        "CURL-E3"
+    ],
+    "corrected": [],
+    "unchanged": [],
+    "event_seq_total": 3
+}
+
+== full range AFTER late labels: weighted CTR 0 < avg prediction -> confirmed overestimation ==
+{
+    "ok": true,
+    "empty": false,
+    "verdict": "confirmed_overestimation",
+    "verdict_text": "\u52a0\u6743\u5e73\u5747\u9884\u6d4b 0.742857 \u4e25\u683c\u9ad8\u4e8e\u5b9e\u9645\u70b9\u51fb\u7387\u53ef\u8fbe\u4e0a\u754c 0.000000\uff08\u4f59\u91cf +0.742857\uff09\uff08\u6807\u7b7e\u5df2\u5230\u9f50\uff0c\u4e0a\u4e0b\u9650\u91cd\u5408\u4e3a\u5b9e\u9645\u52a0\u6743\u70b9\u51fb\u7387\uff09\uff0c\u786e\u8ba4\u6a21\u578b\u9ad8\u4f30\u70b9\u51fb\u7387\u3002",
+    "confirmed_overestimation": true,
+    "interval": {
+        "low": 0.0,
+        "high": 1.0,
+        "lower_inclusive": true,
+        "upper_inclusive": true,
+        "endpoint_one_inclusive": true,
+        "selector": "[0, 1]",
+        "convention": "left-closed right-open; when high == 1 the upper end is inclusive"
+    },
+    "weighting": "inverse_sampling_probability w=1/sampling_probability",
+    "num_exposures": 3,
+    "num_labeled": 3,
+    "num_pending": 0,
+    "weight_total": 7.0,
+    "avg_prediction": 0.7428571428571429,
+    "actual_ctr_lower": 0.0,
+    "actual_ctr_upper": 0.0,
+    "actual_ctr_point": 0.0,
+    "prediction_minus_upper": 0.7428571428571429,
+    "items": [
+        {
+            "exposure_id": "CURL-E1",
+            "product_id": 0,
+            "step_recorded": 0,
+            "predicted_probability": 0.5,
+            "sampling_probability": 0.5,
+            "weight": 2.0,
+            "label": 0,
+            "label_status": "labeled",
+            "label_evaluation_id": "CURL-EVAL-001",
+            "weighted_prediction": 1.0,
+            "weighted_click": 0.0
+        },
+        {
+            "exposure_id": "CURL-E2",
+            "product_id": 1,
+            "step_recorded": 0,
+            "predicted_probability": 0.8,
+            "sampling_probability": 0.25,
+            "weight": 4.0,
+            "label": 0,
+            "label_status": "labeled",
+            "label_evaluation_id": "CURL-EVAL-001",
+            "weighted_prediction": 3.2,
+            "weighted_click": 0.0
+        },
+        {
+            "exposure_id": "CURL-E3",
+            "product_id": 0,
+            "step_recorded": 0,
+            "predicted_probability": 1.0,
+            "sampling_probability": 1.0,
+            "weight": 1.0,
+            "label": 0,
+            "label_status": "labeled",
+            "label_evaluation_id": "CURL-EVAL-001",
+            "weighted_prediction": 1.0,
+            "weighted_click": 0.0
+        }
+    ]
+}
+SUMMARY n: 3 labeled: 3
+avg_prediction: 0.742857142857
+ctr point: 0.0
+confirmed: True confirmed_overestimation
+
+== model reset (training/reset must not move recorded bins) ==
+model reset: step = 0
+re-check after reset: {'num_exposures': 3, 'avg_prediction': 0.7428571428571429, 'actual_ctr_lower': 0.0, 'actual_ctr_upper': 0.0, 'actual_ctr_point': 0.0, 'confirmed_overestimation': True, 'verdict': 'confirmed_overestimation'}
+SUMMARY IDENTICAL ACROSS MODEL RESET: True
+
+== done ==

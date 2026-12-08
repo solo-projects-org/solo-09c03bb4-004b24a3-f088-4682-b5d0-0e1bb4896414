@@ -1,2 +1,12 @@
-.....................................                                    [100%]
-37 passed, 2 warnings in 1.98s
+.............................................................            [100%]
+=============================== warnings summary ===============================
+../tmp/calib-pylibs/starlette/testclient.py:40
+  /tmp/calib-pylibs/starlette/testclient.py:40: DeprecationWarning: The anyio.abc.BlockingPortal alias is deprecated, use anyio.from_thread.BlockingPortal instead.
+    _PortalFactoryType = typing.Callable[[], typing.ContextManager[anyio.abc.BlockingPortal]]
+
+../tmp/calib-pylibs/torch/_subclasses/functional_tensor.py:295
+  /tmp/calib-pylibs/torch/_subclasses/functional_tensor.py:295: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at ../torch/csrc/utils/tensor_numpy.cpp:84.)
+    cpu = _conversion_method_template(device=torch.device("cpu"))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+61 passed, 2 warnings in 2.72s

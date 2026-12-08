@@ -11,14 +11,21 @@ or with Docker Compose (see docker-compose.yml).
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import asdict
 
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .calibration import (
+    CalibrationError,
+    DuplicateExposureError,
+    LabelBatchRejected,
+    calibration_store,
+)
 from .engine import (
     DTYPE,
     StepComputationError,
@@ -27,9 +34,12 @@ from .engine import (
     run_sharded_step,
 )
 from .models import (
+    CalibrationQueryIn,
+    CalibrationRecordIn,
     CompareRequest,
     ErrorBody,
     HealthResponse,
+    LabelBatchIn,
     PredictRequest,
     PredictResponse,
     ResetRequest,
@@ -185,6 +195,37 @@ def _predict_with_products(products: torch.Tensor, req: PredictRequest) -> Predi
     )
 
 
+def _score_one(products: torch.Tensor, product_id: int, query: list[float]) -> tuple[float, float]:
+    """Score one product/query pair with the current committed model.
+
+    Returns ``(logit, click_probability)`` in float64.  Raises
+    :class:`StepComputationError` for an out-of-range product, a dimension
+    mismatch or non-finite input — the same validation rules as ``/predict``.
+    """
+    n_products, dim = products.shape
+    pid = int(product_id)
+    if pid < 0 or pid >= n_products:
+        raise StepComputationError(
+            f"product_id {pid} out of range [0, {n_products})"
+        )
+    q = torch.as_tensor(list(query), dtype=DTYPE)
+    if q.ndim != 1 or q.shape[0] != dim:
+        raise StepComputationError(
+            f"query dimension is {tuple(q.shape)}, expected ({dim},)"
+        )
+    if not bool(torch.isfinite(q).all()):
+        raise StepComputationError("non-finite query vector")
+    with torch.no_grad():
+        logit_t = torch.dot(products[pid], q)
+        if not bool(torch.isfinite(logit_t)):
+            raise StepComputationError("non-finite logit while scoring calibration record")
+        logit = float(logit_t)
+        probability = float(torch.sigmoid(logit_t))
+    if not math.isfinite(probability):
+        raise StepComputationError("non-finite click probability while scoring calibration record")
+    return logit, probability
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -215,6 +256,12 @@ def root() -> dict:
             "predict": "POST /predict  (alias POST /query)",
             "train_step": "POST /train/step",
             "compare_paths": "POST /train/compare",
+            "calibration_record": "POST /calibration/records",
+            "calibration_labels": "POST /calibration/labels",
+            "calibration_query": "POST /calibration/query  (aliases POST /calibration/summary, POST /calibration/check; GET /calibration/summary)",
+            "calibration_records": "GET /calibration/records",
+            "calibration_state": "GET /calibration/state",
+            "calibration_reset": "POST /calibration/reset  (clears only the calibration ledger)",
         },
         "contract": {
             "sample": {"product_id": "int >= 0", "query": "float64-compatible list[float]", "label": "0|1"},
@@ -226,6 +273,11 @@ def root() -> dict:
             },
             "reports": ["grad_norm_before_clip", "peak_staged_rows", "sample_reads"],
             "rollback": "on computation failure / non-finite values the whole step is restored",
+            "calibration": {
+                "record": "POST /calibration/records {exposure_id, product_id, query, sampling_probability in (0,1]}; server freezes step + sigmoid probability",
+                "labels": "POST /calibration/labels {evaluation_id, labels:[{exposure_id, label:0|1}]}; unknown/duplicate id rejects the whole batch",
+                "query": "POST /calibration/query {low?:[0,1], high?:[0,1]}; interval [low,high), high==1 closes the top; IPW w=1/pi; confirmed only when avg_prediction > actual_ctr_upper",
+            },
         },
     }
 
@@ -372,6 +424,131 @@ def train_compare(req: CompareRequest) -> dict | JSONResponse:
             "params_match": comparison.params_match,
             "match": comparison.match,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Calibration audit API
+# ---------------------------------------------------------------------------
+
+def _calibration_error_response(exc: CalibrationError) -> JSONResponse:
+    status_code = 409 if isinstance(exc, DuplicateExposureError) else 400
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "accepted": False, "error": exc.to_error_body()},
+    )
+
+
+@app.post("/calibration/records", tags=["calibration"], response_model=None)
+@app.post("/calibration/record", tags=["calibration"], response_model=None)
+def calibration_record(req: CalibrationRecordIn) -> dict | JSONResponse:
+    """Record one exposure and freeze the current step + click probability.
+
+    The click probability is computed from the *currently committed* model with
+    the same float64 dot-product/sigmoid path as ``/predict``; afterwards it is
+    stored with the record and never recomputed, so later training/reset cannot
+    move records between probability bins.
+    """
+    with state.lock:
+        step_at_record = state.step
+        try:
+            logit, probability = _score_one(state.products, req.product_id, req.query)
+        except StepComputationError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": {"type": type(exc).__name__,
+                                                "message": str(exc)}},
+            )
+    try:
+        record = calibration_store.add_record(
+            exposure_id=req.exposure_id,
+            product_id=req.product_id,
+            query=req.query,
+            sampling_probability=req.sampling_probability,
+            predicted_probability=probability,
+            logit=logit,
+            step=step_at_record,
+        )
+    except CalibrationError as exc:
+        return _calibration_error_response(exc)
+    return {
+        "ok": True,
+        "recorded": True,
+        "record": record.to_public_dict(),
+    }
+
+
+@app.post("/calibration/labels", tags=["calibration"], response_model=None)
+def calibration_label_batch(req: LabelBatchIn) -> dict | JSONResponse:
+    """Atomically report/correct 0/1 labels for a batch under one evaluation id.
+
+    Unknown exposure ids or duplicate ids within the batch reject the entire
+    batch; no label in the batch is applied.
+    """
+    items = [(item.exposure_id, item.label) for item in req.labels]
+    try:
+        result = calibration_store.apply_label_batch(req.evaluation_id, items)
+    except LabelBatchRejected as exc:
+        logger.warning("Calibration label batch rejected (%s): %s",
+                       exc.reason, exc)
+        return _calibration_error_response(exc)
+    except CalibrationError as exc:
+        return _calibration_error_response(exc)
+    return {"ok": True, "accepted": True, **result}
+
+
+@app.post("/calibration/query", tags=["calibration"])
+@app.post("/calibration/summary", tags=["calibration"])
+@app.post("/calibration/check", tags=["calibration"])
+def calibration_query(req: CalibrationQueryIn) -> dict:
+    """Weighted calibration summary for one half-open probability interval."""
+    return calibration_store.summarize(
+        low=req.low, high=req.high, include_items=req.include_records
+    )
+
+
+@app.get("/calibration/summary", tags=["calibration"])
+@app.get("/calibration/query", tags=["calibration"])
+@app.get("/calibration/check", tags=["calibration"])
+def calibration_query_get(
+    low: float | None = Query(default=None, ge=0.0, le=1.0),
+    high: float | None = Query(default=None, ge=0.0, le=1.0),
+    include_records: bool = Query(default=True),
+) -> dict:
+    """GET variant of ``POST /calibration/query`` for curl/browser use."""
+    if low is not None and high is not None and low > high:
+        raise HTTPException(status_code=422, detail="interval low must be <= high")
+    return calibration_store.summarize(low=low, high=high, include_items=include_records)
+
+
+@app.get("/calibration/records", tags=["calibration"])
+def calibration_records(include_query: bool = Query(default=True)) -> dict:
+    """List every frozen calibration record with its current label state."""
+    records = calibration_store.list_records(include_query=include_query)
+    return {"ok": True, "count": len(records), "records": records}
+
+
+@app.get("/calibration/state", tags=["calibration"])
+def calibration_state() -> dict:
+    """Ledger counters and the audit trail of accepted label batches."""
+    return {"ok": True, **calibration_store.status()}
+
+
+@app.post("/calibration/reset", tags=["calibration"])
+def calibration_reset() -> dict:
+    """Clear the calibration ledger only.
+
+    This is a test/demo hygiene helper.  It does **not** reset the model;
+    ``POST /state/reset`` likewise leaves calibration records and their frozen
+    predictions untouched.
+    """
+    calibration_store.clear()
+    return {
+        "ok": True,
+        "reset": "calibration_ledger",
+        "cleared_records": True,
+        "model_state_untouched": True,
+        "model_step": state.step,
     }
 
 

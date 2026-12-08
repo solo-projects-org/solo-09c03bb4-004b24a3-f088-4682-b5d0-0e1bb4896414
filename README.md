@@ -5,9 +5,14 @@
 按商品合并梯度 → 全局 L2 范数裁剪 → 一次 SGD。所有数值路径均为 **CPU、`torch.float64`**。
 
 - 框架：FastAPI 0.115 + Uvicorn 0.34 + Pydantic 2.10 + PyTorch 2.5.1（CPU 版）
-- 启动：Docker Compose（`api` 服务 + 可选 `demo` 一次性演示服务）
-- 试跑证据：`docs/demo-output.txt`（API 演示 23/23 项检查通过）、
-  `docs/pytest-output.txt`（37 项测试全部通过）、
+- 启动：Docker Compose（`api` 服务 + 可选 `demo` / `calibration-demo` 一次性演示服务）
+- 【2026-12-08 新增】**校准核对 API**：冻结曝光时步号与点击概率，凭评估号原子批量补报/更正 0/1 标签，
+  自选左闭右开概率区间（末端为 1 含 1），按入样概率倒数加权返回平均预测与实际 CTR 可达上下限，
+  仅当平均预测严格高于上限才报「已确认高估」；训练/重置后仍按记录预测分区。详见
+  **`docs/calibration-report.md`**、`docs/calibration-demo-output.txt`（52/52）、
+  `docs/calibration-curl-output.txt`
+- 试跑证据：`docs/demo-output.txt`（训练 API 演示 23/23 项检查通过）、
+  `docs/pytest-output.txt`（**61 项测试全部通过**：原 37 + 校准 24）、
   `docs/equivalence-output.txt`（8 组两路等价场景全部通过）
 
 ---
@@ -78,6 +83,15 @@ merged  : dict[pid -> 已 flush 的梯度行之和]（不受 K 限制的全局�
 | POST | `/predict`（别名 `/query`） | 用**当前已提交**参数返回 `step`、`logits`、`probabilities` |
 | POST | `/train/step` | 核心：有界分片合并 → 裁剪 → SGD 提交；失败回滚 |
 | POST | `/train/compare` | 同初值双路径等价校验（只读，不改服务状态；可传 `initial_products` 指定公共初值） |
+| POST | `/calibration/records`（别名 `/calibration/record`） | 记录曝光四要素，服务端冻结**当时步号 + 模型点击概率**；重复曝光 → 409 |
+| POST | `/calibration/labels` | 凭 `evaluation_id` 批量补报/更正 `0/1` 标签；未知曝光或批内重号 → 整批 400 退回 |
+| POST | `/calibration/query`（别名 `/calibration/summary`、`/calibration/check`；另有 GET 同名） | 区间 `[low,high)`（`high=1` 闭上端）IPW 校准汇总：平均预测 + CTR 可达上下限 + 确认判定；无曝光报空 |
+| GET | `/calibration/records` / `/calibration/state` | 冻结记录与标签事件链 / 账本计数与批次审计 |
+| POST | `/calibration/reset` | 仅清空校准账本（测试/演示用），不触碰模型；模型 `/state/reset` 也不清账本 |
+
+> 校准 API 的完整契约、公式与实测数字见 **[`docs/calibration-report.md`](docs/calibration-report.md)**。
+> 核心判定：`p̄ = Σ(1/π)·p / Σ(1/π)`；待回报标签按 0/1 得 `ctr_lo/ctr_hi`；
+> `confirmed_overestimation = 非空 且 p̄ > ctr_hi`（严格）。
 
 ### `POST /train/step` 请求
 
@@ -159,8 +173,16 @@ curl -s http://localhost:8000/health          # {"status":"ok",...,"dtype":"floa
 # 运行自带的 API 请求演示（容器内通过服务名访问 api，自动等待 healthcheck）
 docker compose --profile demo run --rm demo
 
+# 校准核对 API 端到端演示：区间边界 / 迟到标签改变结论 / 重置后复查（52 项断言）
+docker compose --profile calibration-demo run --rm calibration-demo
+
 # 或在宿主机直接跑纯标准库演示（无需安装任何 Python 依赖）
 python3 demo/demo_api.py --base-url http://localhost:8000
+python3 demo/demo_calibration.py --base-url http://localhost:8000
+
+# curl 走查（训练主流程 / 校准流程）
+bash examples/curl_walkthrough.sh
+bash examples/calibration_walkthrough.sh
 
 # 停止
 docker compose down
@@ -182,9 +204,11 @@ pip install -r requirements.txt               # fastapi/uvicorn/pydantic
 
 # 另开终端：
 pip install -r requirements-dev.txt
-pytest -q                                     # 37 passed
+pytest -q                                     # 61 passed（含校准 24 项）
 python scripts/check_equivalence.py          # 两路 1e-9 等价检查
-python3 demo/demo_api.py
+python3 demo/demo_api.py                     # 训练 API 演示 23/23
+python3 demo/demo_calibration.py             # 校准 API 演示 52/52
+bash examples/calibration_walkthrough.sh     # 校准 curl 走查（重置比对）
 ```
 
 ---
@@ -231,6 +255,23 @@ python3 demo/demo_api.py
 请求成功；`examples/curl_walkthrough.sh` 退出码 0，其中 compare `"match": true`、坏 pid `"rolled_back": true`；
 `/docs` 与 `/openapi.json` 均 200，OpenAPI 列出全部 8 条路由。
 
+### 4.3 校准核对 API（2026-12-08 新增，同沙箱真机试跑）
+
+- `pytest -q`：**61 passed**（新增 `tests/test_calibration.py` 24 个测试项，覆盖边界/原子批处理/
+  IPW 上下限/严格判定/重置存活），记录 `docs/pytest-output.txt`。
+- `python3 demo/demo_calibration.py` 对同款 uvicorn 命令启动的真机服务：**52/52 检查通过、退出码 0**，
+  记录 `docs/calibration-demo-output.txt`。头条 `[0.6,1]`（7 条、W=24）实测：
+  冻结加权平均预测 `0.8270833333`；标签全缺时界 `[0,1]` 不确认 → 早到 2 条零标签后上界 `22/24=0.9167`
+  仍不确认 → 迟到评估批补齐后加权 CTR `2/24=0.0833`，**结论翻转为已确认高估**（余量 +0.7438）→
+  更正一条（w=5，0→1）后 CTR `7/24=0.2917`，结论保持；训练一步后实时预测 `0.8→0.000488` 而校准汇总
+  深相等，`/state/reset` 后汇总再次深相等、9 条记录与更正标签均在。
+- `bash examples/calibration_walkthrough.sh` 退出码 0，记录 `docs/calibration-curl-output.txt`：
+  `[0.5,0.8)` 仅含下缘 `CURL-E1`、`[1,1]` 仅含 `p=1` 的 `CURL-E3`；两个坏批均 HTTP 400 整批退回；
+  评估号补报全 0 标签后 `p̄=0.742857`、CTR=0、`confirmed=true`；重置后脚本自检
+  `SUMMARY IDENTICAL ACROSS MODEL RESET: True`。
+- 回归：修改后的服务上原 `demo/demo_api.py` 仍 **23/23**、`scripts/check_equivalence.py` 仍 **8/8 PASS**；
+  服务日志无 500/traceback。完整实现说明、契约与余项见 **`docs/calibration-report.md`**。
+
 ---
 
 ## 5. 需求逐条对照
@@ -249,6 +290,22 @@ python3 demo/demo_api.py
 12. API 演示不等长分片梯度抵消与退回后续训 ✅（`demo/demo_api.py` 23/23，附实测记录）
 13. 交付前核对改动并试跑、写清功能/结果/余项 ✅（本文件 + `docs/` 证据 + 测试）
 
+### 本次校准核对需求（2026-12-08 追加）逐条对照
+
+14. 校准核对 API 接收曝光 ID/商品 ID/查询向量/入样概率，记录当时步号与点击概率 ✅
+    （`POST /calibration/records`，服务端 float64 打分并冻结 `step_recorded/predicted_probability`）
+15. 凭评估号批量补报或更正 0/1 标签；未知曝光或批内重号退回整批 ✅
+    （`POST /calibration/labels` 锁内先全量校验后提交，400 错误体回带两类 ID，零改动；更正保留事件链）
+16. 查询自选概率区间，左闭右开，末端为 1 时包含 1 ✅（`interval_contains` 精确 double 判定；
+    单测 + 演示边界双重验证）
+17. 训练和重置后仍按记录的预测划分区间 ✅（账本独立于 `state`；演示训练后/重置后汇总深相等，测试覆盖）
+18. 入样概率倒数加权，返回区间平均预测与实际点击率可达上下限 ✅（`w=1/π`，`math.fsum`；
+    pending 按 0/1 得上下界）
+19. 仅当平均预测高于上限才报已确认高估；无曝光报空 ✅（严格 `>`；空区间 `empty=true` + null 统计）
+20. Docker Compose 启动并附示例演示区间边界、迟到标签改变结论、重置后复查 ✅
+    （`calibration-demo` profile + `demo/demo_calibration.py` 52/52 + curl 走查 +
+    `docs/calibration-*-output.txt` + `docs/calibration-report.md`）
+
 ---
 
 ## 6. 目录结构
@@ -256,29 +313,36 @@ python3 demo/demo_api.py
 ```
 /workspace
 ├── Dockerfile                  # CPU torch + FastAPI 镜像
-├── docker-compose.yml          # api 服务（healthcheck）+ demo profile
+├── docker-compose.yml          # api（healthcheck）+ demo + calibration-demo 两个 profile
 ├── requirements.txt            # fastapi/uvicorn/pydantic 固定版本
 ├── requirements-torch-cpu.txt  # torch 2.5.1+cpu（CPU 索引）
 ├── requirements-dev.txt        # + httpx/pytest
 ├── .dockerignore / .gitignore
 ├── app/
-│   ├── main.py                 # FastAPI 路由、锁、快照/回滚编排、compare
+│   ├── main.py                 # FastAPI 路由、锁、快照/回滚、compare、校准路由
 │   ├── engine.py               # float64 数学：参考 autograd、有界暂存合并、裁剪、计数
-│   ├── models.py               # Pydantic  schema 与多别名兼容
-│   └── state.py                # 进程内商品矩阵/步号/锁/重置
+│   ├── calibration.py          # 【新】校准账本：冻结预测、原子标签批、半开区间、IPW 上下限
+│   ├── models.py               # Pydantic schema 与多别名兼容（含校准 4 个 schema）
+│   └── state.py                # 进程内商品矩阵/步号/锁/重置（与校准账本解耦）
 ├── tests/
 │   ├── test_engine.py          # 引擎与数值不变量（26 项，含参数化）
-│   └── test_api.py             # HTTP/回滚/别名/续训（11 项）
+│   ├── test_api.py             # HTTP/回滚/别名/续训（11 项）
+│   └── test_calibration.py     # 【新】校准 API 与 IPW 语义（24 个测试项）
 ├── scripts/
 │   ├── check_equivalence.py   # 两路 1e-9 离线核对（8 场景）
 │   └── run_local.sh            # 本机 uvicorn 启动脚本
 ├── demo/
-│   └── demo_api.py             # 纯标准库端到端演示（23 项断言，也作 Compose demo 服务命令）
+│   ├── demo_api.py             # 纯标准库训练端到端演示（23 项断言，Compose demo 命令）
+│   └── demo_calibration.py     # 【新】校准演示（52 项断言，Compose calibration-demo 命令）
 ├── examples/
-│   └── curl_walkthrough.sh    # curl 主流程走查
+│   ├── curl_walkthrough.sh     # curl 训练主流程走查
+│   └── calibration_walkthrough.sh  # 【新】校准 curl 走查（边界/迟到标签/重置复查）
 ├── docs/
-│   ├── demo-output.txt         # 在线演示真实输出（23/23）
-│   ├── pytest-output.txt       # 37 passed
+│   ├── calibration-report.md          # 【新】校准功能交付报告（实现/契约/实测/余项）
+│   ├── calibration-demo-output.txt     # 【新】校准演示真实输出（52/52）
+│   ├── calibration-curl-output.txt     # 【新】校准 curl 走查真实输出（重置比对 True）
+│   ├── demo-output.txt         # 训练在线演示真实输出（23/23）
+│   ├── pytest-output.txt       # 全量 61 passed（原 37 + 校准 24）
 │   └── equivalence-output.txt  # 8 场景等价核对输出
 └── README.md                   # 本交付报告
 ```
@@ -290,13 +354,16 @@ python3 demo/demo_api.py
 1. **Docker Compose 未在本构建沙箱内实际执行**：该沙箱没有 `docker`/`docker compose` CLI、
    没有 Docker daemon，当前用户为非 root（无 sudo），无法在此构建/启动镜像。
    作为等价试跑，我用与 `Dockerfile` 完全相同的版本号和包索引把依赖装进了独立库目录，
-   并以镜像 `CMD` 的同款 uvicorn 命令启动服务完成了全部 HTTP 试跑；
+   并以镜像 `CMD` 的同款 uvicorn 命令启动服务完成了全部 HTTP 试跑（含校准演示 52/52 与 curl 走查）；
    `docker-compose.yml` 已通过 YAML 解析与服务/端口/profile/healthcheck 结构核对，
    Dockerfile 中两条 pip 安装命令的索引与版本均已在本地成功安装。
-   **建议交付环境执行一次**：`docker compose up -d --build && docker compose --profile demo run --rm demo`，
-   预期与 `docs/demo-output.txt` 一致（23/23）。
+   **建议交付环境执行一次**：`docker compose up -d --build && docker compose --profile calibration-demo run --rm calibration-demo`
+   （以及 `docker compose --profile demo run --rm demo`），预期与 `docs/calibration-demo-output.txt`（52/52）、
+   `docs/demo-output.txt`（23/23）一致。
 2. 状态为**单进程内存态 + 单 worker + 进程内锁**（与“单步训练 API”定位一致，Compose 只起一个 api 副本）；
-   若未来多副本/重启不丢状态，需要把商品向量与步号外置（如卷/数据库），当前未做。
+   商品矩阵/步号与**校准账本（曝光记录、冻结预测、标签批次）**都在进程内存中，重启不保留。
+   校准层已隔离在 `app/calibration.py` 的 `CalibrationStore`，未来多副本/持久化只需替换该存储实现；
+   若需要多副本/重启不丢状态，需要把模型向量与账本外置（如卷/数据库），当前未做。
 3. 默认预置矩阵的具体数值由固定 seed + torch CPU Generator 决定（不同 torch 大版本的 RNG 若有变化，
    数值会不同）；评测若要独立复现，请先 `GET /state`（默认回传 `products`）取初值，
    或直接用 `POST /train/compare` 的 `initial_products` 传入双方公共初值——该端点正是为

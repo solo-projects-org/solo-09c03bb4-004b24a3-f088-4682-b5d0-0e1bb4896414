@@ -10,7 +10,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 
@@ -116,6 +123,165 @@ class ResetRequest(BaseModel):
     dim: int = Field(default=4, ge=1, le=4096)
     scale: float = Field(default=0.5, gt=0, le=100.0)
     include_vectors: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Calibration audit schemas
+# ---------------------------------------------------------------------------
+
+def _coerce_id(value: Any) -> Any:
+    """Normalize numeric/string ids to canonical strings (integral floats too)."""
+    if value is None:
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+class CalibrationRecordIn(BaseModel):
+    """Record one exposure with the model prediction frozen at record time."""
+
+    model_config = ConfigDict(populate_by_name=True, allow_inf_nan=True, extra="ignore")
+
+    exposure_id: str = Field(
+        validation_alias=AliasChoices(
+            "exposure_id", "exposureId", "exposure", "eid", "曝光ID", "曝光id"
+        ),
+        description="Unique exposure identifier; ids are canonicalized to strings.",
+    )
+    product_id: int = Field(
+        validation_alias=AliasChoices("product_id", "productId", "pid", "商品ID", "商品id"),
+        description="Index of the preset product vector, in [0, n_products).",
+    )
+    query: list[float] = Field(
+        validation_alias=AliasChoices(
+            "query", "query_vector", "queryVector", "q", "查询向量"
+        ),
+        description="Query vector; length must equal the current model dim.",
+    )
+    sampling_probability: float = Field(
+        gt=0,
+        le=1,
+        validation_alias=AliasChoices(
+            "sampling_probability",
+            "samplingProbability",
+            "sample_probability",
+            "sample_prob",
+            "inclusion_probability",
+            "inclusionProbability",
+            "sampling_rate",
+            "samplingRate",
+            "pi",
+            "入样概率",
+        ),
+        description="Inclusion/sampling probability pi in (0, 1]; weights are 1/pi.",
+    )
+
+    @field_validator("exposure_id", mode="before")
+    @classmethod
+    def _normalize_exposure_id(cls, value: Any) -> Any:
+        return _coerce_id(value)
+
+
+class LabelItemIn(BaseModel):
+    """One exposure -> 0/1 click label inside a batch report/correction."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    exposure_id: str = Field(
+        validation_alias=AliasChoices(
+            "exposure_id", "exposureId", "exposure", "eid", "曝光ID", "曝光id"
+        ),
+    )
+    label: int = Field(
+        ge=0,
+        le=1,
+        validation_alias=AliasChoices(
+            "label", "y", "click", "clicked", "is_click", "click_label",
+            "clickLabel", "标签",
+        ),
+        description="0/1 click label.",
+    )
+
+    @field_validator("exposure_id", mode="before")
+    @classmethod
+    def _normalize_exposure_id(cls, value: Any) -> Any:
+        return _coerce_id(value)
+
+
+class LabelBatchIn(BaseModel):
+    """Atomic batch of label reports/corrections tied to an evaluation number."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    evaluation_id: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices(
+            "evaluation_id",
+            "evaluationId",
+            "eval_id",
+            "evalId",
+            "evaluation_no",
+            "evaluationNo",
+            "eval_no",
+            "evalNo",
+            "batch_id",
+            "batchId",
+            "评估号",
+            "评估编号",
+        ),
+        description="Evaluation/batch number used to audit this label report.",
+    )
+    labels: list[LabelItemIn] = Field(
+        min_length=1,
+        validation_alias=AliasChoices(
+            "labels", "items", "reports", "label_reports", "clicks", "标签", "补报"
+        ),
+        description="Exposure labels; unknown ids or duplicate ids reject the whole batch.",
+    )
+
+    @field_validator("evaluation_id", mode="before")
+    @classmethod
+    def _normalize_evaluation_id(cls, value: Any) -> Any:
+        return _coerce_id(value)
+
+
+class CalibrationQueryIn(BaseModel):
+    """Interval selection for the calibration summary.
+
+    The interval is ``[low, high)`` (left-closed, right-open); when ``high`` is
+    exactly ``1`` the upper end is inclusive, i.e. ``[low, 1]``.  Omitting both
+    bounds selects the full ``[0, 1]`` range.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    low: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices(
+            "low", "lower", "lower_bound", "low_probability", "min_prob", "下限"
+        ),
+    )
+    high: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices(
+            "high", "upper", "upper_bound", "high_probability", "max_prob", "上限"
+        ),
+    )
+    include_records: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("include_records", "includeRecords", "with_items"),
+    )
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "CalibrationQueryIn":
+        if self.low is not None and self.high is not None and self.low > self.high:
+            raise ValueError("interval low must be <= high")
+        return self
 
 
 # ---------------------------------------------------------------------------
